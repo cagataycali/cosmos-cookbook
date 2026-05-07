@@ -98,6 +98,66 @@ tensorrt-edgellm-quantize-llm \
   --quantization fp8
 ```
 
+#### Step 1 (alternative): Quantize with NVIDIA ModelOpt (public tooling)
+
+If `tensorrt-edgellm-quantize-llm` is not available in your environment, you can
+produce an equivalent FP8 checkpoint using [NVIDIA TensorRT Model Optimizer](https://github.com/NVIDIA/TensorRT-Model-Optimizer)
+(public, pip-installable) with vision layers excluded:
+
+```bash
+pip install "nvidia-modelopt[torch]" transformers torch
+```
+
+```python
+import copy, torch
+import modelopt.torch.quantization as mtq
+from transformers import Qwen3VLForConditionalGeneration, AutoProcessor
+
+model = Qwen3VLForConditionalGeneration.from_pretrained(
+    "nvidia/Cosmos-Reason2-2B",
+    torch_dtype=torch.bfloat16, device_map="cuda:0", attn_implementation="sdpa",
+)
+processor = AutoProcessor.from_pretrained("nvidia/Cosmos-Reason2-2B")
+
+# FP8 per-tensor static, LM-only (vision + lm_head excluded)
+cfg = copy.deepcopy(mtq.FP8_DEFAULT_CFG)
+for pat in ["*visual*", "*vision_tower*", "*lm_head*"]:
+    cfg["quant_cfg"][pat + "*"] = {"enable": False}
+
+# Run 8 multimodal calibration batches (see assets/scripts/quantize_fp8_modelopt.py
+# for a complete runnable script) then:
+mtq.quantize(model, cfg, forward_loop=calibrate_fn)
+
+# Export HF-compatible FP8 checkpoint (model.safetensors + hf_quant_config.json)
+from modelopt.torch.export import export_hf_checkpoint
+export_hf_checkpoint(model, export_dir="./quantized/Cosmos-Reason2-2B-fp8")
+```
+
+A fully verified reference checkpoint produced by this flow is published at
+[`cagataydev/cosmos-reason2-2b-fp8-hf`](https://huggingface.co/cagataydev/cosmos-reason2-2b-fp8-hf)
+(2.85 GB, ModelOpt 0.37, LM-only FP8, FP16 vision encoder). The checkpoint
+contains a `hf_quant_config.json` describing the FP8 quantization recipe; TRT-LLM
+(≥ 1.0) and vLLM (with ModelOpt kernel) consume it directly without an
+intermediate ONNX step, which simplifies the deployment pipeline on Jetson.
+
+A runnable end-to-end driver is provided under
+[`assets/scripts/`](./assets/scripts/): `quantize_fp8_modelopt.py`,
+`export_onnx_llm.py`, `export_onnx_visual.py`, and `run_pipeline.sh`.
+
+> **Known Issue — ONNX export of Qwen3-VL attention.** At the time of writing,
+> exporting the LLM to ONNX via `torch.onnx.export` with opset 14 fails inside
+> `scaled_dot_product_attention` when `enable_gqa=True`
+> (`AssertionError: conversion of scaled_dot_product_attention not implemented
+> if enable_gqa is True`). Two workarounds:
+>
+> 1. **Skip ONNX** and feed the FP8 HF checkpoint directly to TRT-LLM / vLLM
+>    (recommended for Jetson — see `run_pipeline.sh --skip-onnx`).
+> 2. **Patch** `torch/onnx/symbolic_opset14.py` or replace the attention module
+>    with a non-GQA equivalent before export (brittle; version-dependent).
+>
+> The engine-build step (§ Step 4) accepts both ONNX-based and HF-checkpoint-based
+> flows, so either path lands at the same downstream artifact layout.
+
 #### Step 2: Export the LLM to ONNX (x86 host)
 
 ```bash
