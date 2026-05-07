@@ -1,0 +1,52 @@
+# Dockerfile for the x86 GPU host side of the Cosmos-Reason2 edge-VLM pipeline.
+# Handles FP8 PTQ + ONNX export; does NOT build TRT engines (that happens on Jetson).
+#
+# Build:   docker build -f Dockerfile.x86-quantize -t cosmos-r2-quant:latest .
+# Run:     docker run --gpus all --rm -it \
+#              -v $PWD:/work -v ~/.cache/huggingface:/root/.cache/huggingface \
+#              cosmos-r2-quant:latest bash
+ARG CUDA_VER=12.4.1
+ARG UBUNTU_VER=22.04
+FROM nvidia/cuda:${CUDA_VER}-cudnn-devel-ubuntu${UBUNTU_VER}
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3.10 python3-pip python3.10-venv \
+        git git-lfs wget ca-certificates && \
+    git lfs install && \
+    rm -rf /var/lib/apt/lists/*
+
+RUN ln -sf /usr/bin/python3.10 /usr/bin/python && \
+    python -m pip install --upgrade pip setuptools wheel
+
+# Pinned versions matching recipe's FP8 targets. Adjust upward as ModelOpt releases
+# new FP8 kernels for sm_89/sm_90 — see modelopt release notes.
+RUN pip install \
+        "torch==2.4.0" \
+        "torchvision==0.19.0" \
+        --index-url https://download.pytorch.org/whl/cu124
+
+RUN pip install \
+        "nvidia-modelopt[torch,hf,onnx]==0.19.0" \
+        "transformers==4.45.0" \
+        "accelerate==0.34.0" \
+        "datasets==2.21.0" \
+        "onnx==1.16.2" \
+        "onnxruntime-gpu==1.19.2" \
+        "safetensors" \
+        "sentencepiece"
+
+# HuggingFace token mount point (use `-e HF_TOKEN=...` or mount ~/.cache/huggingface).
+ENV HF_HOME=/root/.cache/huggingface
+
+WORKDIR /work
+COPY quantize_fp8_modelopt.py export_onnx_llm.py export_onnx_visual.py ./
+
+# Smoke-test: ensure scripts parse.
+RUN python -m py_compile quantize_fp8_modelopt.py export_onnx_llm.py export_onnx_visual.py
+
+CMD ["bash"]
